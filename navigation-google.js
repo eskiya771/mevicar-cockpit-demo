@@ -1361,7 +1361,9 @@ async function computeRouteFrom(from,options={}){
  const order=routes[0].optimizedIntermediateWaypointIndices;
  if(optimize&&(!Array.isArray(order)||order.length!==stops.length||new Set(order).size!==stops.length||order.some(i=>!Number.isInteger(i)||i<0||i>=stops.length)))throw new Error('Google hat keine gültige Zwischenstopp-Reihenfolge geliefert.');
  routeChoices=routes;routeStops=optimize?order.map(i=>stops[i]):stops;routeOrigin={lat:from.lat,lng:from.lng};
- useRoute(routes[0],options);
+ const fastest=options.fastest===true?routes.filter(r=>Number.isFinite(r.durationMillis)&&r.durationMillis>0).reduce((a,b)=>!a||b.durationMillis<a.durationMillis?b:a,null):routes[0];
+ if(!fastest)throw Error('Keine Route mit gültiger Fahrzeit.');
+ useRoute(fastest,options);
  return true;
 }
 function useRoute(route,options){
@@ -2074,7 +2076,7 @@ function updatePosition(p){
  else{maybeWarnTraffic(now);maybeCheckTraffic(now)}
  paintGuidance();
 }
-async function startGuidance(){
+async function startGuidance(options={}){
  if(nativeMode()){
   try{await startNativeNavigation();return 'native'}
   catch(e){status('Android-Navigation: '+(e.message||e));return false}
@@ -2094,9 +2096,11 @@ async function startGuidance(){
  }
  try{
   const actual=await position();
+  if(options.commitGuard&&!options.commitGuard())return false;
   if(manualOrigin&&distanceBetween(manualOrigin,actual)>150){
    await computeRouteFrom(actual);
   }
+  if(options.commitGuard&&!options.commitGuard())return false;
   manualOrigin=null;guidanceActive=true;simulation=false;followCamera=true;overviewActive=false;driveGpsFix=null;driveHeading=routeHeading(actual);guidanceGeneration++;
   gpsAltitudeMeters=null;gpsAltitudeAt=0;
   resetGuidanceProgress();guidanceStartedAt=Date.now();
@@ -2154,6 +2158,76 @@ function stopGuidance(options={}){
   if(stopFocusMarker){stopFocusMarker.setMap(null);stopFocusMarker=null}
  }
 }
+
+/* DEV handoff: reuse the existing address book, Google Places, route engine
+ * and live GPS guidance. No route changes while resolving a destination. */
+async function resolveDevDestination(value){
+ const book=window.MeviWebNavParity?.findExactSavedDestination?.(value);
+ if(!book||book.matches>1)return null;
+ if(book.matches===1){
+  const item=book.entry.item;
+  return valid(item)?item:await webResolveStop(item);
+ }
+ const requested=exactAddressParts(value);
+ if(requested){
+  const result=await resolveExactAddress(value);
+  const actual=result&&placeAddressParts(result.address);
+  return actual&&normAddress(actual.city)===normAddress(requested.city)?result:null;
+ }
+ if(!/^[\p{L}][\p{L} .'-]{1,80}$/u.test(value))return null;
+ await load();
+ const {AutocompleteSessionToken,AutocompleteSuggestion}=await google.maps.importLibrary('places');
+ const token=new AutocompleteSessionToken();
+ const reply=await AutocompleteSuggestion.fetchAutocompleteSuggestions({input:value,language:'de',region:'de',sessionToken:token});
+ const hits=(reply?.suggestions||[]).map(x=>x.placePrediction).filter(p=>
+  p&&p.types?.includes('locality')&&normAddress(p.mainText?.toString?.())===normAddress(value));
+ if(hits.length!==1)return null;
+ const place=hits[0].toPlace();
+ await place.fetchFields({fields:['displayName','formattedAddress','location','types']});
+ const point=geoPoint(place.location);
+ if(!point||!place.types?.includes('locality')||normAddress(place.displayName)!==normAddress(value))return null;
+ return {name:place.displayName,address:place.formattedAddress,...point,placeId:place.id||''};
+}
+let devHandoffBusy=false;
+async function startDevHandoff(request,lease){
+ if(devHandoffBusy||nativeMode()||!key()||request?.preference!=='fastest'||
+    typeof request.destination!=='string'||typeof lease!=='function')return 'failed';
+ const visible=()=>document.visibilityState==='visible'&&lease();
+ const idle=()=>visible()&&!guidanceActive&&!routeData&&!selected&&!manualOrigin&&!previewBusy&&!reRouting;
+ if(!idle())return 'failed';
+ devHandoffBusy=true;
+ const initialSerial=routeRequestSerial,initialSearch=requestSerial;
+ const stillIdle=()=>idle()&&routeRequestSerial===initialSerial&&requestSerial===initialSearch;
+ let target=null,ownedRevision=null,identity=null,committed=false;
+ try{
+  target=await resolveDevDestination(request.destination);
+  if(!stillIdle())return 'failed';
+  if(!valid(target))return 'needs_selection';
+  const from=await position();
+  if(!stillIdle())return 'failed';
+  // This is the existing selected destination, not a second route store.
+  selected={...target};identity=selected;
+  const guard=()=>visible()&&!guidanceActive&&!manualOrigin&&selected===identity&&requestSerial===initialSearch;
+  ownedRevision=routeRequestSerial+1;
+  const ready=await computeRouteFrom(from,{stops:[],fastest:true,commitGuard:guard});
+  const route=routeData;
+  const canStart=()=>guard()&&routeRequestSerial===ownedRevision&&routeData===route;
+  if(!ready||!canStart()||!route||!guidanceSteps.length)return 'failed';
+  const started=await startGuidance({commitGuard:canStart});
+  if(started!==true||!visible()||!guidanceActive||simulation||geoWatch===null||selected!==identity||routeData!==route)return 'failed';
+  window.meviGoogleDestination?.(selected.name,selected.address,{skipPreview:true});
+  window.meviNavigationStarted?.();
+  paintGuidance();
+  committed=true;
+  return 'started';
+ }catch{return 'failed'}
+ finally{
+  // Discard only our unfinished route; never stop a newer manual trip.
+  if(!committed&&ownedRevision!==null&&routeRequestSerial===ownedRevision&&selected===identity)stopGuidance();
+  devHandoffBusy=false;
+ }
+}
+
 function hasPlannedRoute(){return !!routeData}
 function guidanceRunning(){return guidanceActive}
 function locationButton(){
@@ -2164,7 +2238,7 @@ function locationButton(){
   return recenter+'<button type="button" class="mg-map-orientation" onclick="MeviGoogleNav.toggleOrientation()" aria-pressed="'+(!north)+'" aria-label="'+label+'" title="'+label+'">'+(north?'N':'↑')+'</button>';
  }
  function routeInfo(){return routeSummary}
-window.MeviGoogleNav={refreshNativeRoutePreview:readNativePreview,
+window.MeviGoogleNav={startDevHandoff,refreshNativeRoutePreview:readNativePreview,
  currentNativeArrival,showNativeArrival,closeNativeArrival,nativeArrivalAction,
  toggleNativeGuidanceMenu,closeNativeGuidanceMenu,refreshNativeGuidanceMenu,nativeGuidanceMode,
  nativeGuidanceMuted,nativeGuidanceRoadEnabled,nativeGuidanceRoadVoice,nativeGuidanceDetailsHTML,

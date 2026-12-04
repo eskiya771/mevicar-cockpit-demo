@@ -776,11 +776,11 @@ function input(value){
 /* Match spoken destination names against the existing address book first.
  * Only one exact name across distinct saved destinations may auto-route.
  * Ambiguous matches fall through to the normal selectable search list. */
-function routeSavedDestination(value){
+function findExactSavedDestination(value){
  const name=String(value||'').trim().toLocaleLowerCase('de-DE');
- if(!name)return false;
+ if(!name)return {matches:0};
  let book;
- try{book=data()}catch{return false}
+ try{book=data()}catch{return {matches:0}}
  const candidates=[];
  const add=(item,kind,index)=>{
   if(item&&String(item.name||'').trim().toLocaleLowerCase('de-DE')===name)
@@ -793,8 +793,12 @@ function routeSavedDestination(value){
  for(const entry of candidates){
   if(!unique.some(other=>sameSearchDestination(other.item,entry.item)))unique.push(entry);
  }
- if(unique.length!==1)return false;
- const selected=unique[0];
+ return {matches:unique.length,entry:unique.length===1?unique[0]:null};
+}
+function routeSavedDestination(value){
+ const found=findExactSavedDestination(value);
+ if(found.matches!==1)return false;
+ const selected=found.entry;
  // Reuse the ordinary saved-address selection and route calculation.
  // Avoid rendering the search overlay for an exact saved name.
  s.app='nav';s.mode='map';s.nav='browse';s.keyboard=false;
@@ -1280,6 +1284,6 @@ function nativeImport(){if(provider.importPicker)void provider.importPicker().ca
 window.openSearch=open;
 function overlayHTML(){return view==='edit'?editHTML():view==='results'?poiHTML():view==='place'?placeHTML():searchHTML()}
 window.searchOverlay=overlayHTML;
-window.MeviWebNavParity={overlayHTML,quickDestinations,quickSelect,quickIcon:ico,focusSearch,hideSearchKeyboard,blankResultsTapped,resultsScrolled,typeKey,selectedDestinationHTML:()=>s.nav==='preview'?placeHTML():'',open,openMapPlace,back,close,input,routeExactAddress,routeExactCity,routeSavedDestination,voicePoiContext,refineVoicePoi,voiceResultState,voiceSelectResult,clear,tab:setTab,choose,slot,poi,poiAlongRoute,openStopSearch,addStopResult,addStopPlace,comparePoiDetours,retryPoiDetours,retryPoi,poiSort,poiOpenNow,backToSearch,showPlace,retryPlace,checkStopDetour,backFromPlace,savePlace,routeResult,routePlace,submitSearch,book,bookBack,add,remove,edit,editField,editIcon,editSlot,cancelEdit,saveEdit,removeEdited,move,clearHistory,exportBook,importBook,nativeImport,filter:filterBook,resultsHTML:()=>view==='results'?poiRows():view==='search'?searchRows():''};
+window.MeviWebNavParity={overlayHTML,quickDestinations,quickSelect,quickIcon:ico,focusSearch,hideSearchKeyboard,blankResultsTapped,resultsScrolled,typeKey,selectedDestinationHTML:()=>s.nav==='preview'?placeHTML():'',open,openMapPlace,back,close,input,routeExactAddress,routeExactCity,routeSavedDestination,findExactSavedDestination,voicePoiContext,refineVoicePoi,voiceResultState,voiceSelectResult,clear,tab:setTab,choose,slot,poi,poiAlongRoute,openStopSearch,addStopResult,addStopPlace,comparePoiDetours,retryPoiDetours,retryPoi,poiSort,poiOpenNow,backToSearch,showPlace,retryPlace,checkStopDetour,backFromPlace,savePlace,routeResult,routePlace,submitSearch,book,bookBack,add,remove,edit,editField,editIcon,editSlot,cancelEdit,saveEdit,removeEdited,move,clearHistory,exportBook,importBook,nativeImport,filter:filterBook,resultsHTML:()=>view==='results'?poiRows():view==='search'?searchRows():''};
 window.render?.();
 })();
